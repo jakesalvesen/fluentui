@@ -20,6 +20,19 @@ export interface IResizeGroup {
    * Remeasures the available space.
    */
   remeasure(): void;
+
+  /**
+   * Drops the cached measurements and fits the data again from the full data, the way a new `data` object with
+   * another `cacheKey` is fit. Call this when something other than the data has changed the size of the content,
+   * for example a style sheet or a font. Every step is measured again, so it costs more than `remeasure` and
+   * should be called sparingly. A call while a fit is under way starts that fit over, so calls in every frame can
+   * keep the fit from finishing until they stop. Do not call it in response to `onReduceData`, `onGrowData` or
+   * `dataDidRender`, since the new fit calls them again. While the group has no size, for example inside
+   * `display: none`, a call does nothing. The data is measured in a hidden copy of the content, which takes any ref
+   * that the content sets and clears it when the copy is removed. Content that sets a ref can read
+   * `MeasuredContext` and set the ref only where `isMeasured` is false.
+   */
+  forceLayoutUpdate(): void;
 }
 
 /**

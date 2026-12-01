@@ -20,6 +20,20 @@ export interface ICommandBar {
    * Remeasures the available space.
    */
   remeasure(): void;
+
+  /**
+   * Drops the cached measurements of the items and fits them again from the full set, the way the bar does when
+   * its items change. Call this when something other than the items has changed their size, for example a style
+   * sheet or a font. Items that do not fit move into the overflow menu, which calls `onDataReduced`. Items that
+   * come back into the bar do not go through `onDataGrown`, as after a change of the items. Every step is measured
+   * again, so it should be called sparingly. A call while a fit is under way starts that fit over. Do not call it
+   * in response to `onDataReduced` or `dataDidRender`, since the new fit calls them again. While the bar has no
+   * size, for example inside `display: none`, a call does nothing. The items are measured in a hidden copy of the
+   * bar, which does not take the `componentRef` or `elementRef` of an item or of `overflowButtonProps`, or the
+   * `componentRef` of the `tooltipHostProps` of an item. An `onRender` function that sets a ref can read
+   * `MeasuredContext` and set the ref only where `isMeasured` is false.
+   */
+  forceLayoutUpdate(): void;
 }
 
 /**

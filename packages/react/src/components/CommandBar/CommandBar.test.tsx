@@ -4,7 +4,11 @@ import userEvent from '@testing-library/user-event';
 import { CommandBar } from './CommandBar';
 import { isConformant } from '../../common/isConformant';
 import { resetIds } from '../../Utilities';
-import type { IContextualMenuItem } from '../../ContextualMenu';
+import type { IButton, IButtonProps } from '../../Button';
+import type { IContextualMenuItem, IContextualMenuRenderItem } from '../../ContextualMenu';
+import type { ITooltipHost } from '../../Tooltip';
+import type { ICommandBar, ICommandBarItemProps, ICommandBarProps } from './CommandBar.types';
+import type { IResizeGroup, IResizeGroupProps } from '../../ResizeGroup';
 
 describe('CommandBar', () => {
   beforeEach(() => {
@@ -297,5 +301,409 @@ describe('CommandBar', () => {
 
     // Make sure the menu is still open after the re-render
     expect(getByRole('menu').querySelector('.SubMenuClassUpdate')).toBeTruthy();
+  });
+
+  it('keeps focus() working after forceLayoutUpdate()', () => {
+    jest.useFakeTimers();
+    // jsdom has no layout, so focus() takes every element for hidden unless it has an offsetParent.
+    const offsetParent = jest
+      .spyOn(HTMLElement.prototype, 'offsetParent', 'get')
+      .mockImplementation(function (this: HTMLElement) {
+        return this.parentElement;
+      });
+    // A measurement pass ends in a render that schedules the next pass, and focus() moves the focus in the
+    // next frame, so run the timers until none are left.
+    const runAllTimers = () => {
+      for (let pass = 0; pass < 20 && jest.getTimerCount() > 0; pass++) {
+        act(() => {
+          jest.runAllTimers();
+        });
+      }
+    };
+
+    // A 500px bar with 100px buttons, so that forceLayoutUpdate() fits the items again in a hidden copy.
+    const getBoundingClientRect = jest
+      .spyOn(Element.prototype, 'getBoundingClientRect')
+      .mockImplementation(function (this: Element) {
+        const width = this.matches('[style*="visibility: hidden"]')
+          ? this.querySelectorAll('button').length * 100
+          : 500;
+        return { width, height: 0, top: 0, right: width, bottom: 0, left: 0, x: 0, y: 0 } as DOMRect;
+      });
+
+    try {
+      const commandBar = React.createRef<ICommandBar>();
+      const { getAllByRole } = render(
+        <CommandBar
+          componentRef={commandBar}
+          items={[
+            { key: '1', text: 'First' },
+            { key: '2', text: 'Second' },
+          ]}
+        />,
+      );
+      runAllTimers();
+
+      act(() => {
+        commandBar.current!.focus();
+      });
+      runAllTimers();
+      expect(document.activeElement).toBe(getAllByRole('menuitem')[0]);
+      act(() => {
+        (document.activeElement as HTMLElement).blur();
+      });
+      expect(document.activeElement).toBe(document.body);
+
+      // forceLayoutUpdate() renders a hidden copy of the items to measure them, and removes it again.
+      act(() => {
+        commandBar.current!.forceLayoutUpdate();
+      });
+      runAllTimers();
+
+      act(() => {
+        commandBar.current!.focus();
+      });
+      runAllTimers();
+      expect(document.activeElement).toBe(getAllByRole('menuitem')[0]);
+    } finally {
+      offsetParent.mockRestore();
+      getBoundingClientRect.mockRestore();
+    }
+  });
+
+  describe('forceLayoutUpdate(), remeasure() and the items in the overflow menu', () => {
+    // jsdom has no layout, so the tests set the width of one button and of the bar.
+    let buttonWidth: number;
+    let barWidth: number;
+    const commandBar = React.createRef<ICommandBar>();
+    let items: ICommandBarItemProps[];
+    let onDataGrown: jest.Mock;
+    const originalGetBoundingClientRect = Element.prototype.getBoundingClientRect;
+
+    const runAllTimers = () => {
+      for (let pass = 0; pass < 20 && jest.getTimerCount() > 0; pass++) {
+        act(() => {
+          jest.runAllTimers();
+        });
+      }
+      expect(jest.getTimerCount()).toBe(0);
+    };
+    const forceLayoutUpdate = () => {
+      act(() => {
+        commandBar.current!.forceLayoutUpdate();
+      });
+      runAllTimers();
+    };
+    // What a buttonAs component gets: the props of the button, with the flag of the item among them.
+    type IRenderedButtonProps = IButtonProps & Pick<ICommandBarItemProps, 'renderedInOverflow'>;
+    const renderBar = (barItems: ICommandBarItemProps[], props: Partial<ICommandBarProps> = {}) => {
+      items = barItems;
+      onDataGrown = jest.fn();
+      const bar = () => <CommandBar componentRef={commandBar} items={items} onDataGrown={onDataGrown} {...props} />;
+      const { rerender } = render(bar());
+      runAllTimers();
+      // Renders the bar again with the same items, as it is when a parent renders again.
+      return {
+        renderAgain: () => {
+          rerender(bar());
+          runAllTimers();
+        },
+      };
+    };
+    // The text of the item buttons that the bar shows, without the overflow button.
+    const getButtonsInBar = () =>
+      Array.from(
+        document.querySelectorAll('[data-automation-id="visibleContent"] button:not(.ms-CommandBar-overflowButton)'),
+      ).map(button => button.textContent);
+    const renderDefaultButtons = () => {
+      renderBar([
+        { key: '1', text: 'First' },
+        { key: '2', text: 'Second' },
+        { key: '3', text: 'Third' },
+      ]);
+      // Three buttons do not fit in 250px, and neither do two buttons and the overflow button.
+      expect(items.map(item => item.renderedInOverflow)).toEqual([undefined, true, true]);
+    };
+
+    beforeEach(() => {
+      jest.useFakeTimers();
+      buttonWidth = 100;
+      barWidth = 250;
+      Element.prototype.getBoundingClientRect = function (this: HTMLElement): DOMRect {
+        let width = 0;
+        if (this.style.position === 'fixed' && this.style.visibility === 'hidden') {
+          // The div that the ResizeGroup renders the items into to measure them. A button can say how wide it
+          // is, and every other button has the same width.
+          this.querySelectorAll('button').forEach(button => {
+            width += Number(button.getAttribute('data-width') ?? buttonWidth);
+          });
+        } else if (this.firstElementChild?.lastElementChild?.getAttribute('data-automation-id') === 'visibleContent') {
+          // The root of the ResizeGroup.
+          width = barWidth;
+        }
+        return { width, height: 0, top: 0, right: width, bottom: 0, left: 0, x: 0, y: 0 } as DOMRect;
+      };
+    });
+
+    afterEach(() => {
+      Element.prototype.getBoundingClientRect = originalGetBoundingClientRect;
+    });
+
+    it('shows the items again when the bar has more room', () => {
+      renderDefaultButtons();
+      barWidth = 400;
+      forceLayoutUpdate();
+
+      expect(getButtonsInBar()).toEqual(['First', 'Second', 'Third']);
+      // The new fit starts from all items in the bar, as after a change of the items, so the items that come back
+      // do not go through onDataGrown.
+      expect(onDataGrown).not.toHaveBeenCalled();
+    });
+
+    it('shows the items again when the items have become smaller', () => {
+      renderDefaultButtons();
+      buttonWidth = 50;
+      forceLayoutUpdate();
+
+      expect(getButtonsInBar()).toEqual(['First', 'Second', 'Third']);
+      expect(onDataGrown).not.toHaveBeenCalled();
+    });
+
+    it('moves more items into the overflow menu when the items have become larger', () => {
+      barWidth = 400;
+      const onDataReduced = jest.fn();
+      renderBar(
+        [
+          { key: '1', text: 'First' },
+          { key: '2', text: 'Second' },
+          { key: '3', text: 'Third' },
+        ],
+        { onDataReduced },
+      );
+      expect(getButtonsInBar()).toEqual(['First', 'Second', 'Third']);
+
+      // Something other than the items makes every button wider, for example a style sheet.
+      buttonWidth = 150;
+      forceLayoutUpdate();
+
+      expect(getButtonsInBar()).toEqual(['First']);
+      expect(items.map(item => item.renderedInOverflow)).toEqual([undefined, true, true]);
+      expect(onDataReduced.mock.calls.map(([item]) => item.key)).toEqual(['3', '2']);
+    });
+
+    it('keeps the items where they are when a render function reads renderedInOverflow', () => {
+      // Each item says how wide it is: 100px in the bar, and half of that in the overflow menu. The overflow
+      // button is 20px wide.
+      buttonWidth = 20;
+      const onRender = (item: ICommandBarItemProps) => (
+        <button data-width={item.renderedInOverflow ? 50 : 100}>{item.text}</button>
+      );
+      renderBar(['First', 'Second', 'Third'].map(text => ({ key: text, text, onRender })));
+      // Three items do not fit in 250px. Two items and the overflow button do.
+      expect(items.map(item => item.renderedInOverflow)).toEqual([undefined, undefined, true]);
+
+      // The new fit measures the third item in the bar, where it is 100px wide, and puts it back in the menu.
+      forceLayoutUpdate();
+
+      expect(items.map(item => item.renderedInOverflow)).toEqual([undefined, undefined, true]);
+      expect(getButtonsInBar()).toEqual(['First', 'Second']);
+    });
+
+    it('settles when a timer that onDataReduced sets calls remeasure()', () => {
+      const onDataReduced = jest.fn(() => {
+        setTimeout(() => commandBar.current?.remeasure(), 0);
+      });
+      // Each run of the timers checks that none are left, so remeasure() does not run the callbacks again.
+      renderBar(
+        [
+          { key: '1', text: 'First' },
+          { key: '2', text: 'Second' },
+          { key: '3', text: 'Third' },
+        ],
+        { onDataReduced },
+      );
+
+      expect(items.map(item => item.renderedInOverflow)).toEqual([undefined, true, true]);
+      expect(getButtonsInBar()).toEqual(['First']);
+      const callsAtFirst = onDataReduced.mock.calls.length;
+
+      // remeasure() still reads the size of the bar, and the two items come back.
+      barWidth = 400;
+      act(() => {
+        commandBar.current!.remeasure();
+      });
+      runAllTimers();
+      expect(getButtonsInBar()).toEqual(['First', 'Second', 'Third']);
+      expect(onDataReduced).toHaveBeenCalledTimes(callsAtFirst);
+    });
+
+    it('calls remeasure() of a ResizeGroup from resizeGroupAs that has no forceLayoutUpdate()', () => {
+      const remeasureOfGroup = jest.fn();
+      const ResizeGroupWithoutForceLayoutUpdate = (props: IResizeGroupProps) => {
+        // A ResizeGroup that was written before forceLayoutUpdate existed.
+        const handle: Partial<IResizeGroup> = { remeasure: remeasureOfGroup };
+        React.useImperativeHandle(props.componentRef, () => handle as IResizeGroup);
+        return <div />;
+      };
+      render(
+        <CommandBar
+          componentRef={commandBar}
+          items={[{ key: '1', text: 'First' }]}
+          resizeGroupAs={ResizeGroupWithoutForceLayoutUpdate}
+        />,
+      );
+
+      commandBar.current!.forceLayoutUpdate();
+      expect(remeasureOfGroup).toHaveBeenCalledTimes(1);
+    });
+
+    it('settles when the application calls forceLayoutUpdate() in onDataReduced', () => {
+      const onDataReduced = jest.fn(() => commandBar.current?.forceLayoutUpdate());
+      // Each run of the timers checks that none are left, so the bar does not fit its items again without end.
+      renderBar(
+        [
+          { key: '1', text: 'First' },
+          { key: '2', text: 'Second' },
+          { key: '3', text: 'Third' },
+        ],
+        { onDataReduced },
+      );
+      expect(items.map(item => item.renderedInOverflow)).toEqual([undefined, true, true]);
+
+      onDataReduced.mockClear();
+      forceLayoutUpdate();
+      expect(items.map(item => item.renderedInOverflow)).toEqual([undefined, true, true]);
+      // The new fit starts from all items in the bar, and moves the third and the second item into the menu.
+      expect(onDataReduced).toHaveBeenCalledTimes(2);
+    });
+
+    // Three items in a 250px bar: two items and the overflow button fit, and the third item is in the overflow menu.
+    // The application then adds a fourth item and the bar gets wider. The pass from the full data that this starts
+    // measures all four items in the bar, while the flag of the third item still says that it is in the menu.
+    const threeItems = ['First', 'Second', 'Third'];
+    const addFourthItem = (renderAgain: () => void, item: Partial<ICommandBarItemProps> = {}) => {
+      items = [...items, { key: 'Fourth', text: 'Fourth', ...item }];
+      barWidth = 380;
+      renderAgain();
+    };
+
+    it('keeps the overflow menu when an item that reads its flag is measured in the bar', () => {
+      // Each item is 100px wide in the bar and 50px wide in the overflow menu, and the overflow button is 20px.
+      buttonWidth = 20;
+      const onRender = (item: ICommandBarItemProps) => (
+        <button data-width={item.renderedInOverflow ? 50 : 100}>{item.text}</button>
+      );
+      const { renderAgain } = renderBar(threeItems.map(text => ({ key: text, text, onRender })));
+      expect(items.map(item => item.renderedInOverflow)).toEqual([undefined, undefined, true]);
+
+      addFourthItem(renderAgain, { onRender });
+
+      // Drawn with their flags, the four items would take 350px and all of them would be shown.
+      expect(getButtonsInBar()).toEqual(['First', 'Second', 'Third']);
+    });
+
+    it('renders an item in the bar with the flag off and gives its click handler the item itself', () => {
+      buttonWidth = 20;
+      const onClick = jest.fn();
+      const rendered: IRenderedButtonProps[] = [];
+      const buttonAs = (props: IRenderedButtonProps) => {
+        rendered.push(props);
+        return <button data-width={100}>{props.text}</button>;
+      };
+      const { renderAgain } = renderBar(
+        threeItems.map(text => ({ key: text, text, onClick })),
+        { buttonAs },
+      );
+      expect(items.map(item => item.renderedInOverflow)).toEqual([undefined, undefined, true]);
+
+      rendered.length = 0;
+      addFourthItem(renderAgain, { onClick });
+
+      // The pass from the full data renders the third item in the bar to measure it, and the bar then shows it,
+      // while the flag on the item still says that it is in the overflow menu.
+      expect(getButtonsInBar()).toEqual(['First', 'Second', 'Third']);
+      const thirdButtons = rendered.filter(props => props.text === 'Third');
+      expect(thirdButtons.length).toBeGreaterThan(0);
+      thirdButtons.forEach(props => expect(props.renderedInOverflow).toBe(false));
+      expect(items[2].renderedInOverflow).toBe(true);
+
+      thirdButtons[0].onClick!({} as React.MouseEvent<HTMLButtonElement>);
+      expect(onClick).toHaveBeenCalledTimes(1);
+      expect(onClick.mock.calls[0][1]).toBe(items[2]);
+    });
+
+    it('keeps the componentRef of an item set after forceLayoutUpdate()', () => {
+      const firstRef = React.createRef<IContextualMenuRenderItem>();
+      const farRef = React.createRef<IContextualMenuRenderItem>();
+      barWidth = 400;
+      renderBar(
+        [
+          { key: '1', text: 'First', componentRef: firstRef },
+          { key: '2', text: 'Second' },
+        ],
+        { farItems: [{ key: 'far', text: 'Far', componentRef: farRef }] },
+      );
+      expect(getButtonsInBar()).toEqual(['First', 'Second', 'Far']);
+      expect(firstRef.current).not.toBeNull();
+      expect(farRef.current).not.toBeNull();
+
+      // The new fit renders a hidden copy of the items to measure them, and removes it again.
+      forceLayoutUpdate();
+
+      expect(firstRef.current).not.toBeNull();
+      expect(farRef.current).not.toBeNull();
+    });
+
+    it('keeps the elementRef of an item and the refs of the overflow button set after forceLayoutUpdate()', () => {
+      const itemElementRef = React.createRef<HTMLElement>();
+      const overflowButtonRef = React.createRef<IButton>();
+      const overflowElementRef = React.createRef<HTMLElement>();
+      renderBar([{ key: '1', text: 'First', elementRef: itemElementRef }], {
+        overflowItems: [{ key: 'more', text: 'More' }],
+        overflowButtonProps: { componentRef: overflowButtonRef, elementRef: overflowElementRef },
+      });
+      const getVisibleButtons = () =>
+        Array.from(document.querySelectorAll('[data-automation-id="visibleContent"] button'));
+      expect(getVisibleButtons()).toHaveLength(2);
+      expect(itemElementRef.current).toBe(getVisibleButtons()[0]);
+      expect(overflowButtonRef.current).not.toBeNull();
+      expect(overflowElementRef.current).toBe(getVisibleButtons()[1]);
+
+      // The new fit renders a hidden copy of the bar, with an overflow button of its own, and removes it again.
+      forceLayoutUpdate();
+
+      expect(itemElementRef.current).toBe(getVisibleButtons()[0]);
+      expect(overflowButtonRef.current).not.toBeNull();
+      expect(overflowElementRef.current).toBe(getVisibleButtons()[1]);
+    });
+
+    it('keeps the componentRef of the tooltip host of an icon-only item set after forceLayoutUpdate()', () => {
+      const tooltipHostRef = React.createRef<ITooltipHost>();
+      renderBar([
+        { key: '1', text: 'First', iconOnly: true, tooltipHostProps: { componentRef: tooltipHostRef } },
+        { key: '2', text: 'Second' },
+      ]);
+      expect(document.querySelectorAll('[data-automation-id="visibleContent"] button')).toHaveLength(2);
+      expect(tooltipHostRef.current).not.toBeNull();
+
+      // The new fit renders a hidden copy of the bar, with a tooltip host of its own, and removes it again.
+      forceLayoutUpdate();
+
+      expect(tooltipHostRef.current).not.toBeNull();
+    });
+
+    it('gives onRender the item itself in the hidden copy too when the item has no ref', () => {
+      const onRender = jest.fn((item: ICommandBarItemProps) => <button>{item.text}</button>);
+      const first: ICommandBarItemProps = { key: '1', text: 'First', onRender };
+      renderBar([first, { key: '2', text: 'Second' }]);
+      onRender.mockClear();
+
+      // The new fit renders the item in the bar and in a hidden copy of the bar. An onRender function that
+      // compares the item with one that the application holds gets the same object in both.
+      forceLayoutUpdate();
+
+      expect(onRender.mock.calls.length).toBeGreaterThan(1);
+      expect(onRender.mock.calls.filter(([item]) => item !== first)).toHaveLength(0);
+    });
   });
 });

@@ -9,7 +9,7 @@ import {
   initializeComponentRef,
 } from '../../Utilities';
 import { OverflowSet } from '../../OverflowSet';
-import { ResizeGroup } from '../../ResizeGroup';
+import { MeasuredContext, ResizeGroup } from '../../ResizeGroup';
 import { FocusZone, FocusZoneDirection } from '../../FocusZone';
 import { CommandBarButton } from '../../Button';
 import { TooltipHost } from '../../Tooltip';
@@ -123,49 +123,89 @@ export class CommandBarBase extends React.Component<ICommandBarProps, {}> implem
     this._resizeGroup.current && this._resizeGroup.current.remeasure();
   }
 
+  public forceLayoutUpdate(): void {
+    const { current: resizeGroup } = this._resizeGroup;
+    // A ResizeGroup from resizeGroupAs that was written before forceLayoutUpdate existed only has remeasure.
+    if (resizeGroup?.forceLayoutUpdate) {
+      resizeGroup.forceLayoutUpdate();
+    } else {
+      resizeGroup?.remeasure();
+    }
+  }
+
   private _onRenderData = (data: ICommandBarData): JSXElement => {
     const { ariaLabel, primaryGroupAriaLabel, farItemsGroupAriaLabel } = this.props;
     const hasSecondSet = data.farItems && data.farItems.length > 0;
 
     return (
-      <FocusZone
-        className={css(this._classNames.root)}
-        direction={FocusZoneDirection.horizontal}
-        role={'menubar'}
-        aria-label={ariaLabel}
-      >
-        {/*Primary Items*/}
-        <OverflowSet
-          role={hasSecondSet ? 'group' : 'none'}
-          aria-label={hasSecondSet ? primaryGroupAriaLabel : undefined}
-          componentRef={this._overflowSet}
-          className={css(this._classNames.primarySet)}
-          items={data.primaryItems}
-          overflowItems={data.overflowItems.length ? data.overflowItems : undefined}
-          onRenderItem={this._onRenderItem}
-          onRenderOverflowButton={this._onRenderOverflowButton}
-        />
+      <MeasuredContext.Consumer>
+        {({ isMeasured }) => (
+          <FocusZone
+            className={css(this._classNames.root)}
+            direction={FocusZoneDirection.horizontal}
+            role={'menubar'}
+            aria-label={ariaLabel}
+          >
+            {/*Primary Items*/}
+            <OverflowSet
+              role={hasSecondSet ? 'group' : 'none'}
+              aria-label={hasSecondSet ? primaryGroupAriaLabel : undefined}
+              // ResizeGroup also renders the data in a hidden copy to measure it. That copy must not take a ref,
+              // because it would clear the ref when it is removed: focus() would stop working, and so would the
+              // componentRef of an item.
+              componentRef={isMeasured ? undefined : this._overflowSet}
+              className={css(this._classNames.primarySet)}
+              items={data.primaryItems}
+              overflowItems={data.overflowItems.length ? data.overflowItems : undefined}
+              onRenderItem={isMeasured ? this._onRenderMeasuredItem : this._onRenderItem}
+              onRenderOverflowButton={isMeasured ? this._onRenderMeasuredOverflowButton : this._onRenderOverflowButton}
+            />
 
-        {/*Secondary Items*/}
-        {hasSecondSet && (
-          <OverflowSet
-            role="group"
-            aria-label={farItemsGroupAriaLabel}
-            className={css(this._classNames.secondarySet)}
-            items={data.farItems}
-            onRenderItem={this._onRenderItem}
-            onRenderOverflowButton={nullRender}
-          />
+            {/*Secondary Items*/}
+            {hasSecondSet && (
+              <OverflowSet
+                role="group"
+                aria-label={farItemsGroupAriaLabel}
+                className={css(this._classNames.secondarySet)}
+                items={data.farItems}
+                onRenderItem={isMeasured ? this._onRenderMeasuredItem : this._onRenderItem}
+                onRenderOverflowButton={nullRender}
+              />
+            )}
+          </FocusZone>
         )}
-      </FocusZone>
+      </MeasuredContext.Consumer>
     );
   };
 
-  private _onRenderItem = (item: ICommandBarItemProps): JSXElement | React.ReactNode => {
+  private _onRenderMeasuredItem = (item: ICommandBarItemProps): JSXElement | React.ReactNode =>
+    this._onRenderItem(item, true);
+
+  private _onRenderItem = (item: ICommandBarItemProps, isMeasured?: boolean): JSXElement | React.ReactNode => {
+    // This renders the items of the bar, so none of them is in the overflow menu. The flag of an item can still
+    // say that it is: the bar sets it when it moves the item into the menu, and only the step that moves the
+    // item back clears it. A pass that starts from the full data renders every item here to measure it, without
+    // moving any of them. Render such an item with the flag off.
+    let renderedItem: ICommandBarItemProps = item.renderedInOverflow ? { ...item, renderedInOverflow: false } : item;
+    if (isMeasured) {
+      const { componentRef, elementRef, tooltipHostProps } = renderedItem;
+      if (componentRef || elementRef || tooltipHostProps?.componentRef) {
+        // The hidden copy that ResizeGroup measures is removed afterwards, which would clear a ref that it took
+        // while the button or the tooltip host in the bar is still there. So the copy gets the item without those
+        // refs. An item that has none of them is passed on as it is.
+        renderedItem = {
+          ...renderedItem,
+          componentRef: undefined,
+          elementRef: undefined,
+          tooltipHostProps: tooltipHostProps && { ...tooltipHostProps, componentRef: undefined },
+        };
+      }
+    }
+
     if (item.onRender) {
       // These are the top level items, there is no relevant menu dismissing function to
       // provide for the IContextualMenuItem onRender function. Pass in a no op function instead.
-      return item.onRender(item, () => undefined);
+      return item.onRender(renderedItem, () => undefined);
     }
 
     // eslint-disable-next-line @typescript-eslint/no-deprecated
@@ -173,7 +213,7 @@ export class CommandBarBase extends React.Component<ICommandBarProps, {}> implem
     const commandButtonProps: ICommandBarItemProps = {
       allowDisabledFocus: true,
       role: 'menuitem',
-      ...item,
+      ...renderedItem,
       styles: getCommandButtonStyles(item.buttonStyles),
       className: css('ms-CommandBarItem-link', item.className),
       text: !item.iconOnly ? itemText : undefined,
@@ -188,7 +228,7 @@ export class CommandBarBase extends React.Component<ICommandBarProps, {}> implem
           content={itemText}
           // eslint-disable-next-line @typescript-eslint/no-deprecated
           setAriaDescribedBy={false}
-          {...item.tooltipHostProps}
+          {...renderedItem.tooltipHostProps}
         >
           {this._commandButton(item, commandButtonProps)}
         </TooltipHost>
@@ -231,7 +271,13 @@ export class CommandBarBase extends React.Component<ICommandBarProps, {}> implem
     };
   }
 
-  private _onRenderOverflowButton = (overflowItems: ICommandBarItemProps[]): JSXElement => {
+  private _onRenderOverflowButton = (overflowItems: ICommandBarItemProps[]): JSXElement =>
+    this._renderOverflowButton(overflowItems, false);
+
+  private _onRenderMeasuredOverflowButton = (overflowItems: ICommandBarItemProps[]): JSXElement =>
+    this._renderOverflowButton(overflowItems, true);
+
+  private _renderOverflowButton = (overflowItems: ICommandBarItemProps[], isMeasured: boolean): JSXElement => {
     const {
       overflowButtonProps = {}, // assure that props is not empty
     } = this.props;
@@ -244,6 +290,8 @@ export class CommandBarBase extends React.Component<ICommandBarProps, {}> implem
     const overflowProps: IButtonProps = {
       role: 'menuitem',
       ...overflowButtonProps,
+      // The hidden copy that ResizeGroup measures must not take the refs of the overflow button either.
+      ...(isMeasured && { componentRef: undefined, elementRef: undefined }),
       styles: { menuIcon: { fontSize: '17px' }, ...overflowButtonProps.styles },
       className: css('ms-CommandBar-overflowButton', overflowButtonProps.className),
       menuProps: { ...overflowButtonProps.menuProps, items: combinedOverflowItems },

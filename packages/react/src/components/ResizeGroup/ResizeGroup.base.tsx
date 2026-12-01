@@ -349,9 +349,16 @@ function useResizeState(
   props: IResizeGroupProps,
   nextResizeGroupStateProvider: ReturnType<typeof getNextResizeGroupStateProvider>,
   rootRef: React.RefObject<HTMLDivElement | null>,
+  dropMeasurementCache: () => void,
 ) {
   const initialStateData = useConst(() => nextResizeGroupStateProvider.getInitialResizeGroupState(props.data));
-  const [resizeData, dispatchResizeDataAction] = React.useReducer(resizeDataReducer, initialStateData);
+  // React runs the reducer of the render that handles an action. So the 'startOver' action of forceLayoutUpdate
+  // starts over from the data of that render, which can be newer than the data at the time of the call.
+  const [resizeData, dispatchResizeDataAction] = React.useReducer(
+    (state: IResizeGroupState, action: ResizeDataAction | 'startOver') =>
+      resizeDataReducer(state, action === 'startOver' ? { type: 'dataToMeasure', value: props.data } : action),
+    initialStateData,
+  );
 
   // Reset state when new data is provided
   React.useEffect(() => {
@@ -384,11 +391,39 @@ function useResizeState(
     }
   }, [rootRef]);
 
-  return [stateRef, updateResizeState, remeasure] as const;
+  const forceLayoutUpdate: () => void = React.useCallback(() => {
+    if (!rootRef.current) {
+      return;
+    }
+
+    const { width, height } = rootRef.current.getBoundingClientRect();
+    if (width === 0 && height === 0) {
+      // A group without a size is not laid out, for example inside display: none, and its content measures 0 as
+      // well. That says nothing about the size of the content, so keep the cached measurements.
+      return;
+    }
+
+    // Start over from the full data, as when new data is provided, but with an empty cache.
+    dropMeasurementCache();
+    dispatchResizeDataAction('startOver');
+  }, [rootRef, dropMeasurementCache]);
+
+  return [stateRef, updateResizeState, remeasure, forceLayoutUpdate] as const;
 }
 
 function useResizingBehavior(props: IResizeGroupProps, rootRef: React.RefObject<HTMLDivElement | null>) {
-  const nextResizeGroupStateProvider = useConst(getNextResizeGroupStateProvider);
+  // The cache is held in an object so that forceLayoutUpdate can replace it with an empty one, the way List
+  // replaces its page cache in forceUpdate.
+  const measurementCache = useConst(() => ({ current: getMeasurementCache() }));
+  const nextResizeGroupStateProvider = useConst(() =>
+    getNextResizeGroupStateProvider({
+      getCachedMeasurement: data => measurementCache.current.getCachedMeasurement(data),
+      addMeasurementToCache: (data, measurement) => measurementCache.current.addMeasurementToCache(data, measurement),
+    }),
+  );
+  const dropMeasurementCache = React.useCallback(() => {
+    measurementCache.current = getMeasurementCache();
+  }, [measurementCache]);
 
   // A div that can be used for the initial measurement so that we can avoid mounting a second instance
   // of the component being measured for the initial render.
@@ -400,10 +435,19 @@ function useResizingBehavior(props: IResizeGroupProps, rootRef: React.RefObject<
   // Tracks if any content has been rendered to the user. This enables us to do some performance optimizations
   // for the initial render.
   const hasRenderedContent = React.useRef(false);
+  // The div that the latest render measures the data in.
+  const measuredDiv = React.useRef(initialHiddenDiv);
 
   const async: Async = useAsync();
 
-  const [stateRef, updateResizeState, remeasure] = useResizeState(props, nextResizeGroupStateProvider, rootRef);
+  const [stateRef, updateResizeState, remeasure, forceLayoutUpdate] = useResizeState(
+    props,
+    nextResizeGroupStateProvider,
+    rootRef,
+    dropMeasurementCache,
+  );
+  // The cache that this render reads to decide whether it renders the data for measurement.
+  const cacheOfRender = measurementCache.current;
 
   React.useEffect(() => {
     if (stateRef.current.renderedData) {
@@ -414,6 +458,13 @@ function useResizingBehavior(props: IResizeGroupProps, rootRef: React.RefObject<
 
   React.useEffect((): void => {
     async.requestAnimationFrame(() => {
+      // forceLayoutUpdate has replaced the cache since this render. The render put its data in the hidden div only
+      // when the data was not in the cache that it read, so the div may not hold the data that this frame would
+      // measure now. The render that follows the call asks for a frame of its own.
+      if (cacheOfRender !== measurementCache.current) {
+        return;
+      }
+
       let containerDimension = undefined;
       if (stateRef.current.measureContainer && rootRef.current) {
         const boundingRect = rootRef.current.getBoundingClientRect();
@@ -424,7 +475,10 @@ function useResizingBehavior(props: IResizeGroupProps, rootRef: React.RefObject<
         props,
         stateRef.current,
         () => {
-          const refToMeasure = !hasRenderedContent.current ? initialHiddenDiv : updateHiddenDiv;
+          // hasRenderedContent says which div a render uses from now on, and it can change between a render and
+          // its frame: when the result of the first measurement and new data to measure land in the same render,
+          // that render still measures in the initial div.
+          const refToMeasure = measuredDiv.current;
           if (!refToMeasure.current) {
             return 0;
           }
@@ -448,11 +502,13 @@ function useResizingBehavior(props: IResizeGroupProps, rootRef: React.RefObject<
   );
 
   const isInitialMeasure = !hasRenderedContent.current && dataNeedsMeasuring;
+  measuredDiv.current = isInitialMeasure ? initialHiddenDiv : updateHiddenDiv;
 
   return [
     stateRef.current.dataToMeasure,
     stateRef.current.renderedData,
     remeasure,
+    forceLayoutUpdate,
     initialHiddenDiv,
     updateHiddenDiv,
     dataNeedsMeasuring,
@@ -485,13 +541,17 @@ export const ResizeGroupBase: React.FunctionComponent<IResizeGroupProps> = React
     dataToMeasure,
     renderedData,
     remeasure,
+    forceLayoutUpdate,
     initialHiddenDiv,
     updateHiddenDiv,
     dataNeedsMeasuring,
     isInitialMeasure,
   ] = useResizingBehavior(props, rootRef);
 
-  React.useImperativeHandle(props.componentRef, () => ({ remeasure }), [remeasure]);
+  React.useImperativeHandle(props.componentRef, () => ({ remeasure, forceLayoutUpdate }), [
+    remeasure,
+    forceLayoutUpdate,
+  ]);
 
   useDebugWarnings(props);
 

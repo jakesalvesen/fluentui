@@ -1,0 +1,6 @@
+{
+  "type": "minor",
+  "comment": "feat: add forceLayoutUpdate() to ResizeGroup and CommandBar to measure the content again",
+  "packageName": "@fluentui/react",
+  "email": "171317405+jakesalvesen@users.noreply.github.com"
+}
